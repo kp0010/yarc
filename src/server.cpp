@@ -1,6 +1,5 @@
 #include <cassert>
 #include <cerrno>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +10,7 @@
 #include <netinet/ip.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,7 +22,7 @@
 struct Conn {
     int fd = -1;
 
-    // Event Requirement POLLIN, POLLOUT, POLLX
+    // Event Requirement POLLIN, POLLOUT, POLLCLS
     bool want_read = false;
     bool want_write = false;
     bool want_close = false;
@@ -41,160 +41,127 @@ static void fd_set_non_blocking(int fd) {
     // TODO: Handle errno
 }
 
-std::pair<std::vector<int>, std::vector<int>> check_ready_fds(std::vector<Conn> *read_conns, std::vector<Conn> *write_conns) {
-    std::pair<std::vector<int>, std::vector<int>> ready_fds;
+void poll_fds(std::vector<struct pollfd>* pollfds) {
+    int n_pollfds = std::size(*pollfds);
 
-    // printf("sizes: %d  |  %d\n", std::size(*read_conns), std::size(*write_conns));
+    if (n_pollfds == 0)
+        return;
 
-    if (std::size(*read_conns) == 0 && std::size(*write_conns) == 0)
-        return ready_fds;
+    int res = poll(pollfds->data(), n_pollfds, -1);
 
-    int n_read_conns = std::size(*read_conns);
-    int n_write_conns = std::size(*write_conns);
-
-    // Read FDs
-    struct pollfd read_req_pollfds[n_read_conns];
-
-    for (int read_i=0; read_i < n_read_conns; read_i++)
-      read_req_pollfds[read_i] = {(*read_conns)[read_i].fd, POLL_IN};
-
-    int res = poll(read_req_pollfds, n_read_conns, 0);
-
-    if (res < 0 && errno != 0) {
-        std::cerr << "Error While Polling in Read\n";
+    if (res < 0 && errno != EINTR) {
+        std::cerr << "Error While Polling\n";
         std::exit(EXIT_FAILURE);
     }
-
-    for (const auto& read_req_pollfd: read_req_pollfds)
-        if ((read_req_pollfd.revents & POLL_IN) > 0)
-            ready_fds.first.push_back(read_req_pollfd.fd);
-
-    /////////////////////////////////////////////////////////////
-
-    // Write FDs
-    struct pollfd write_req_pollfds[n_write_conns];
-
-    for (int write_i=0; write_i < n_write_conns; write_i++)
-      write_req_pollfds[write_i] = {(*write_conns)[write_i].fd, POLL_OUT};
-
-    res = poll(write_req_pollfds, n_write_conns, 0);
-
-    if (res < 0 && errno != 0) {
-        std::cerr << "Error While Polling in Write\n";
-        std::exit(EXIT_FAILURE);
-    }
-
-    for (const auto& write_req_pollfd: write_req_pollfds)
-        if ((write_req_pollfd.revents & POLL_OUT) > 0)
-            ready_fds.second.push_back(write_req_pollfd.fd);
-
-    // if (std::size(ready_fds.first) > 0)
-    //     printf("RETURNING: %d | %d\n", std::size(ready_fds.first), std::size(ready_fds.second));
-
-    return ready_fds;
 }
 
-void single_read_write(int fd) {
-    char r_buf[64] = {};
+Conn* handle_accept(int fd) {
+    struct sockaddr_in client_addr = {};
+    socklen_t addr_len = sizeof(client_addr);
+    int conn_fd = accept(fd, (struct sockaddr *)&client_addr, &addr_len);
 
-    ssize_t n = read(fd, &r_buf, sizeof(r_buf));
-
-    if (n < 0) {
-        std::cerr << "Read()\n";
-        std::exit(EXIT_FAILURE);
-    }
-
-    printf("Message From Client: %s\n", r_buf);
-
-    char w_buf[] = "HELLO FROM REDIS SERVER";
-
-    n = write(fd, &w_buf, sizeof(w_buf));
-
-    if (n < 0) {
-        std::cerr << "Write()\n";
-        std::exit(EXIT_FAILURE);
-    }
-
-    printf("Wrote to the Server Successfully\n");
-}
-
-int32_t read_full(int fd, char *buf, int n) {
-    int rv;
-    while (n > 0) {
-        rv = read(fd, buf, n);
-        if (rv <= 0) {
-            // std::cerr << "Reading more than Requirement\n";
-            return -1;
+    if (conn_fd < 0) {
+        if (errno != EAGAIN) {
+            std::cerr << "conn_fd: " << conn_fd << "  |  errno: " << errno << std::endl;
+            std::cerr << "Client Acception Error\n";
+            return nullptr;
         }
+    } else {
+        printf("Connected To %d\n", conn_fd);
 
-        assert(rv <= n);
+        fd_set_non_blocking(conn_fd);
 
-        n -= rv;
-        buf += rv;
+        return new Conn{
+            conn_fd, 
+            true, false, false,
+            {}, {}
+        };
     }
 
-    return 0;
+    return {};
 }
 
-int32_t write_all(int fd, char *buf, int n) {
-    int rv;
+void append_buffer(std::vector<u_int8_t>* buffer, u_int8_t data[1024], int len) {
+    buffer->insert(buffer->end(), data, data + len);
+}
 
-    while (n > 0) {
-        rv = write(fd, buf, n);
-        if (rv <= 0) {
-            // std::cerr << "Writing more than Requirement\n";
-            return -1;
+void consume_buffer(std::vector<u_int8_t>* buffer, int len) {
+    buffer->erase(buffer->begin(), buffer->begin() + len);
+}
+
+bool attempt_parsing(Conn *conn) {
+    // Read More to get the length
+    if (conn->incoming.size() < 4)
+        return false;
+
+    uint32_t len = -1;
+    memcpy(&len, conn->incoming.data(), 4);
+
+    // Read More to get the complete message with length len
+    if (conn->incoming.size() < 4 + len)
+        return false;
+
+    uint8_t *request = &conn->incoming[4];
+
+    for (int i = 0; i < len; i++) 
+        printf("%c", conn->incoming[i+4]);
+    printf("\n");
+
+    append_buffer(&conn->outgoing, (uint8_t*) &len, 4);
+    append_buffer(&conn->outgoing, request, len);
+
+    consume_buffer(&conn->incoming, 4 + len);
+
+    return true;
+}
+
+int handle_read(Conn* conn) {
+    u_int8_t read_buf[1024];
+
+    int rv = read(conn->fd, &read_buf, 1024);
+
+    if (rv < 0 && errno != EAGAIN) {
+        conn->want_close = true;
+        std::cerr << "Error while Reading to Socket\n";
+        return rv;
+    }
+
+    if (rv > 0) {
+        append_buffer(&conn->incoming, read_buf, rv);
+
+        std::cout << "Received From " << conn->fd << ": ";
+
+        attempt_parsing(conn);
+
+        if (conn->outgoing.size() > 0) {
+            conn->want_write = true;
+            conn->want_read = false;
         }
-
-        assert(rv <= n);
-
-        n -= rv;
-        buf += rv;
     }
 
-    return 0;
+    return rv;
 }
 
-const int max_message_size = 1 << 12;
+int handle_write(Conn* conn) {
+    assert(conn->outgoing.size() > 0);
 
-int32_t single_request(int fd) {
-    char r_buf[max_message_size + 4];
+    int rv = write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
 
-    int32_t err = read_full(fd, r_buf, 4);
-    if (err) {
-        // std::cerr << (errno == 0 ? "EOF" : "Int:Read_Full()\n");
-        return err;
+    if (rv < 0) {
+        conn->want_close = true;
+        std::cerr << "Error when Writing from socket" << std::endl;
+        // exit(EXIT_FAILURE);
+        return rv;
     }
 
-    uint32_t len = 0;
-    memcpy(&len, r_buf, 4);
+    consume_buffer(&conn->outgoing, rv);
 
-    if (len > max_message_size) {
-        std::cerr << "Message size too large: " << len << std::endl;
-        return -1;
+    if (conn->incoming.size() == 0) {
+        conn->want_read = true;
+        conn->want_write = false;
     }
 
-    err = read_full(fd, &r_buf[4], len);
-
-    if (err) {
-        // std::cerr << (errno == 0 ? "EOF" : "Msg:Read_Full()\n");
-        return err;
-    }
-
-    printf("\nMessage From Client: %.*s\n", len, &r_buf[4]);
-
-    const char resp[] = "RESPONSE FROM SERVER";
-    char w_buf[4 + sizeof(resp)];
-    len = (uint32_t)strlen(resp);
-
-    memcpy(w_buf, &len, 4);
-    memcpy(&w_buf[4], resp, len);
-
-    err = write_all(fd, w_buf, len+4);
-
-    printf("Message Sent to Client: %.*s\n", len, &w_buf[4]);
-
-    return err;
+    return rv;
 }
 
 int main() {
@@ -210,154 +177,62 @@ int main() {
     addr.sin_addr.s_addr = htonl(0);
 
     int rv = bind(fd, (const struct sockaddr *)&addr, sizeof(addr));
-
     if (rv) {
         std::cerr << "Bind(): " << errno << std::endl;
         std::exit(EXIT_FAILURE);
     }
 
     rv = listen(fd, SOMAXCONN);
-
     if (rv) {
         std::cerr << "Listen()\n";
         std::exit(EXIT_FAILURE);
     }
+
     printf("Binded and Listening Succesfully\n");
 
     fd_set_non_blocking(fd);
 
-    std::vector<Conn> cli_cons;
     std::unordered_map<int, struct Conn*> fdToConn;
+    std::vector<struct pollfd> pollfds;
 
-    int count = 0;
+    fdToConn[fd] = new Conn {
+        fd,
+        true, false, false,
+        {}, {}
+    };
 
     for (;;) {
-        struct sockaddr_in client_addr = {};
-        socklen_t addr_len = sizeof(client_addr);
-        int conn_fd = accept(fd, (struct sockaddr *)&client_addr, &addr_len);
+        pollfds.clear();
 
-        if (conn_fd < 0) {
-            if (errno != EAGAIN) {
-                std::cerr << "conn_fd: " << conn_fd << "  |  errno: " << errno << std::endl;
-                std::cerr << "Client Acception Error\n";
-                continue;
-            }
-        } else {
-            printf("Connected To %d\n", conn_fd);
+        pollfds.push_back((struct pollfd){fd, POLLIN, 0});
 
-            fd_set_non_blocking(conn_fd);
+        for (const auto& cli_con: fdToConn) {
+            if (cli_con.first == fd) continue;
 
-            fdToConn[conn_fd] = new Conn{
-                conn_fd, 
-                true, false, false,
-                {}, {}
-            };
-
-            cli_cons.push_back(*fdToConn[conn_fd]);
-
-            count++;
+            pollfds.push_back({
+                cli_con.first,
+                static_cast<short>((cli_con.second->want_read ? POLLIN:0) | (cli_con.second->want_write ? POLLOUT:0))
+            });
         }
 
-        std::vector<Conn> read_waiting;
-        std::vector<Conn> write_waiting;
-        std::vector<Conn> close_waiting;
+        poll_fds(&pollfds);
 
-        for (auto& cli_con: cli_cons) {
-            if (cli_con.want_read == true) {
-                read_waiting.push_back(cli_con);
-            } if (cli_con.want_write == true) {
-                write_waiting.push_back(cli_con);
-            } if (cli_con.want_close == true) {
-                close_waiting.push_back(cli_con);
-            }
-        }
+        if (pollfds[0].revents & POLLIN)
+            if (Conn* new_con = handle_accept(fd))
+                fdToConn[new_con->fd] = new_con;
 
-        // printf("SIZE: %d\n", std::size(read_waiting));
+        for (int i = 1; i < std::size(pollfds); i++) {
+            Conn* cur_con = fdToConn[pollfds[i].fd];
 
-        auto result = check_ready_fds(&read_waiting, &write_waiting);
-
-        std::vector<int>read_ready_fds = result.first;
-        std::vector<int>write_ready_fds = result.second;
-
-        for (int read_fd: read_ready_fds) {
-            struct Conn *curCon = fdToConn[read_fd];
-
-            printf("CURCON: %d\n", curCon->fd);
-
-            char read_buf[1024];
-
-            int rv = read(curCon->fd, &read_buf, 1024);
-
-            std::cout << rv << std::endl;
-
-            if (rv < 0 && errno != EAGAIN) {
-                std::cerr << "Error while Reading to Socket\n";
-                continue;
+            if (pollfds[i].revents & POLLERR || cur_con->want_close) {
+                close(cur_con->fd);
+            } else if (pollfds[i].revents & POLLIN) {
+                handle_read(cur_con);
+            } else if (pollfds[i].revents & POLLOUT) {
+                handle_write(cur_con);
             }
 
-            if (std::size(curCon->incoming) > 1024)
-                curCon->want_read = false;
-
-            for (int i=0; i < rv; i++)
-                printf("%d", read_buf[i]);
-
-            printf("\n");
-
-            for (int i=0; i < rv; i++)
-                printf("%c", read_buf[i]);
-
-            printf("\n");
-            // printf("Read: %  |  From: %d\n", new std::string((*curCon).incoming.begin(), (*curCon).incoming.end()), curCon->fd);
         }
-
-        // for (auto& cli_con: cli_cons) {
-            // if (cli_con.want_read == true) {
-        //         printf("READING %d\n", cli_con.fd);
-        //
-        //         int rv = read(cli_con.fd, &cli_con.incoming, sizeof(cli_con.incoming));
-        //
-        //         if (rv < 0 && errno != EAGAIN) {
-        //             std::cerr << "Error while Reading to Socket\n";
-        //             continue;
-        //         }
-        //
-        //         if (std::size(cli_con.incoming) > 0)
-        //             cli_con.want_read = false;
-        //
-        //     } if (cli_con.want_write == true) {
-        //         int rv = write(cli_con.fd, &cli_con.outgoing, sizeof(cli_con.outgoing));
-        //
-        //         if (rv < 0 && errno != EAGAIN) {
-        //             std::cerr << "Error when Writing from Socket\n";
-        //             continue;
-        //         }
-        //     } if (cli_con.want_close == true) {
-        //         int rv = close(cli_con.fd);
-        //
-        //         if (rv < 0 && errno != EAGAIN) {
-        //             std::cerr << "Error when Closing the Socket\n";
-        //             continue;
-        //         }
-        //     }
-        // }
-
-
-        // close(conn_fd);
-
-        // printf("%d - %d    :    ", conn_fd, count);
-        // printf("%i\n", htonl(client_addr.sin_addr.s_addr));
-        // single_read_write(conn_fd);
-
-        // for (;;) {
-        //     int32_t err = single_request(conn_fd);
-        //     if (err) {
-        //         break;
-        //     }
-        // }
-
-        // for (;;) {
-        //     addr_len
-        // }
     }
 
     close(fd);

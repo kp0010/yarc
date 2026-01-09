@@ -66,29 +66,29 @@ int32_t request_response(int fd, const char* request) {
 
     printf("Message Sent to Server: %.*s\n", len, &w_bug[4]);
 
-    // char r_buf[4 + max_message_size];
-    //
-    // int32_t err = read_full(fd, r_buf, 4);
-    // if (err) {
-    //     // std::cerr << (errno == 0 ? "EOF" : "Int:Read_Full()\n");
-    //     return err;
-    // }
-    //
-    // memcpy(&len, r_buf, 4);
-    //
-    // if (len > max_message_size) {
-    //     std::cerr << "Message size too Large: " << len << std::endl;
-    //     return -1;
-    // }
-    //
-    // err = read_full(fd, &r_buf[4], len);
-    // if (err) {
-    //     // std::cerr << (errno == 0 ? "EOF" : "Msg:Read_Full()\n");
-    //     return err;
-    // }
-    //
-    // printf("Message From Server: %.*s\n\n", len, &r_buf[4]);
-    //
+    char r_buf[4 + max_message_size];
+
+    int32_t err = read_full(fd, r_buf, 4);
+    if (err) {
+        // std::cerr << (errno == 0 ? "EOF" : "Int:Read_Full()\n");
+        return err;
+    }
+
+    memcpy(&len, r_buf, 4);
+
+    if (len > max_message_size) {
+        std::cerr << "Message size too Large: " << len << std::endl;
+        return -1;
+    }
+
+    err = read_full(fd, &r_buf[4], len);
+    if (err) {
+        // std::cerr << (errno == 0 ? "EOF" : "Msg:Read_Full()\n");
+        return err;
+    }
+
+    printf("Message From Server: %.*s\n\n", len, &r_buf[4]);
+
     return 0;
 }
 
@@ -113,7 +113,7 @@ int main() {
     }
 
     // std::string w_msg = "{    \n    x: 159\n    y: 80\n    status: on\n}";
-    // std::string w_msg = "HELLO WORLD FROM CLIENT";
+    // std::string w_msg = "HELLO WORLD FROM CLIENT"
 
     // char request[64];
     for (int i=1; i <= 100; i++) {
